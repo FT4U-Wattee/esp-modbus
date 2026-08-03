@@ -146,7 +146,11 @@ int port_dequeue_packet(QueueHandle_t queue, frame_entry_t *frame_info_ptr)
     if (queue && frame_info_ptr) {
         ret = queue_pop(queue, NULL, MB_TCP_BUFF_MAX_SIZE, &frame_info);
         if (ret == ESP_OK) {
-            if ((frame_info.pid == 0) && (frame_info.uid < MB_ADDRESS_MAX)) {
+            /* Admit the TCP pseudo-address (255) alongside regular unit ids —
+             * the slave object maps it to its base unit for legacy masters
+             * that default to UID 255. */
+            if ((frame_info.pid == 0) && ((frame_info.uid < MB_ADDRESS_MAX)
+                    || (frame_info.uid == MB_TCP_PSEUDO_ADDRESS))) {
                 *frame_info_ptr = frame_info;
                 ESP_LOGD(TAG, "Dequeue data, length=%d, TID=0x%" PRIx16, (int)frame_info_ptr->len, (int)frame_info_ptr->tid);
                 return ERR_OK;
@@ -257,7 +261,8 @@ int port_read_packet(mb_node_info_t *info_ptr)
             return ERR_VAL;
         }
 
-        if (ptemp_buf[MB_TCP_UID] > MB_ADDRESS_MAX) {
+        if ((ptemp_buf[MB_TCP_UID] > MB_ADDRESS_MAX)
+                && (ptemp_buf[MB_TCP_UID] != MB_TCP_PSEUDO_ADDRESS)) {
             info_ptr->recv_err = ERR_BUF;
             return ERR_BUF;
         }

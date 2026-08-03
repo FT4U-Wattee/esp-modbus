@@ -139,6 +139,19 @@ esp_err_t mbc_slave_unlock(void *ctx)
     return ESP_OK;
 }
 
+/**
+ * Set the number of consecutive UIDs accepted by the slave (multi-UID banking)
+ */
+esp_err_t mbc_slave_set_uid_span(void *ctx, uint8_t span)
+{
+    MB_RETURN_ON_FALSE(ctx, ESP_ERR_INVALID_STATE, TAG,
+                       "Slave interface is not correctly initialized.");
+    mbs_controller_iface_t *mbs_controller = MB_SLAVE_GET_IFACE(ctx);
+    mb_err_enum_t status = mbs_set_uid_span(mbs_controller->mb_base, span);
+    MB_RETURN_ON_FALSE((status == MB_ENOERR), ESP_ERR_INVALID_STATE, TAG, "mb stack set uid span failure.");
+    return ESP_OK;
+}
+
 #if CONFIG_FMB_CONTROLLER_SLAVE_ID_SUPPORT
 /**
  * Set object ID for the Modbus controller

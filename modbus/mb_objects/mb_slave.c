@@ -13,6 +13,7 @@
 #include "ascii_transport.h"
 #include "rtu_transport.h"
 #include "tcp_transport.h"
+#include "mb_utils.h"
 
 static const char *TAG = "mb_object.slave";
 
@@ -34,6 +35,7 @@ typedef struct {
     uint16_t length;
     uint8_t func_code;
     uint8_t rcv_addr;
+    uint8_t uid_span;               /* number of consecutive accepted UIDs (banked), >= 1 */
     uint64_t curr_trans_id;
     volatile uint16_t *pdu_snd_len;
     handler_descriptor_t handler_descriptor;
@@ -43,6 +45,16 @@ mb_err_enum_t mbs_delete(mb_base_t *inst);
 mb_err_enum_t mbs_enable(mb_base_t *inst);
 mb_err_enum_t mbs_disable(mb_base_t *inst);
 mb_err_enum_t mbs_poll(mb_base_t *inst);
+
+mb_err_enum_t mbs_set_uid_span(mb_base_t *inst, uint8_t span)
+{
+    mbs_object_t *mbs_obj = MB_GET_OBJ_CTX(inst, mbs_object_t, base);
+    if ((span < 1) || (span > (65535 / MB_UID_BANK_REGS))) {
+        return MB_EINVAL;
+    }
+    mbs_obj->uid_span = span;
+    return MB_ENOERR;
+}
 
 // The helper function to register custom function handler for slave
 mb_err_enum_t mbs_set_handler(mb_base_t *inst, uint8_t func_code, mb_fn_handler_fp handler)
@@ -207,6 +219,7 @@ mb_err_enum_t mbs_rtu_create(mb_serial_opts_t *ser_opts, void **in_out_obj)
                      TAG, "default handlers registration fail, err: %d", (int)ret);
     mbs_obj->cur_mode = ser_opts->mode;
     mbs_obj->mb_address = ser_opts->uid;
+    mbs_obj->uid_span = 1;
     mbs_obj->cur_state = STATE_DISABLED;
     transp_obj->get_tx_frm(transp_obj, &mbs_obj->frame);
     mbs_obj->base.port_obj = transp_obj->port_obj;
@@ -266,6 +279,7 @@ mb_err_enum_t mbs_ascii_create(mb_serial_opts_t *ser_opts, void **in_out_obj)
                      TAG, "default handlers registration fail, err: %d", (int)ret);
     mbs_obj->cur_mode = ser_opts->mode;
     mbs_obj->mb_address = ser_opts->uid;
+    mbs_obj->uid_span = 1;
     mbs_obj->cur_state = STATE_DISABLED;
     transp_obj->get_tx_frm(transp_obj, &mbs_obj->frame);
     mbs_obj->base.port_obj = transp_obj->port_obj;
@@ -326,6 +340,7 @@ mb_err_enum_t mbs_tcp_create(mb_tcp_opts_t *tcp_opts, void **in_out_obj)
                      TAG, "default handlers registration fail, err: %d", (int)ret);
     mbs_obj->cur_mode = tcp_opts->mode;
     mbs_obj->mb_address = tcp_opts->uid;
+    mbs_obj->uid_span = 1;
     mbs_obj->cur_state = STATE_DISABLED;
     transp_obj->get_tx_frm(transp_obj, &mbs_obj->frame);
     mbs_obj->base.port_obj = transp_obj->port_obj;
@@ -476,7 +491,9 @@ mb_err_enum_t mbs_poll(mb_base_t *inst)
             // Check if the frame is for us. If not ,send an error process event.
             if (status == MB_ENOERR) {
                 // Check if the frame is for us. If not ignore the frame.
-                if ((mbs_obj->rcv_addr == mbs_obj->mb_address) || (mbs_obj->rcv_addr == MB_ADDRESS_BROADCAST)
+                if (((mbs_obj->rcv_addr >= mbs_obj->mb_address)
+                        && ((uint16_t)mbs_obj->rcv_addr < (uint16_t)mbs_obj->mb_address + mbs_obj->uid_span))
+                        || (mbs_obj->rcv_addr == MB_ADDRESS_BROADCAST)
                         || (mbs_obj->rcv_addr == MB_TCP_PSEUDO_ADDRESS)) {
                     mbs_obj->curr_trans_id = event.get_ts;
                     (void)mb_port_event_post(MB_OBJ(inst->port_obj), EVENT(EV_EXECUTE | EV_TRANS_START));
@@ -496,7 +513,76 @@ mb_err_enum_t mbs_poll(mb_base_t *inst)
             MB_RETURN_ON_FALSE(mbs_obj->frame, MB_EILLSTATE, TAG, "receive buffer fail.");
             ESP_LOGD(TAG, MB_OBJ_FMT":EV_EXECUTE", MB_OBJ_PARENT(inst));
             mbs_obj->func_code = mbs_obj->frame[MB_PDU_FUNC_OFF];
+            /* Multi-UID banking: shift the PDU register address into the
+             * addressed unit's bank. UID 0 (broadcast) and 255 (TCP
+             * pseudo-address) map to bank 0. Non-register FCs untouched.
+             * Write-class responses echo the register address, so the
+             * shift is reverted on the response before it is sent. */
+            uint16_t bank_shift = 0;
+            if ((mbs_obj->uid_span > 1)
+                    && (mbs_obj->rcv_addr != MB_ADDRESS_BROADCAST)
+                    && (mbs_obj->rcv_addr != MB_TCP_PSEUDO_ADDRESS)
+                    && (mbs_obj->rcv_addr > mbs_obj->mb_address)) {
+                bank_shift = (uint16_t)(mbs_obj->rcv_addr - mbs_obj->mb_address) * MB_UID_BANK_REGS;
+            }
+            if (bank_shift) {
+                switch (mbs_obj->func_code) {
+                    case MB_FUNC_READ_COILS:
+                    case MB_FUNC_READ_DISCRETE_INPUTS:
+                    case MB_FUNC_READ_HOLDING_REGISTER:
+                    case MB_FUNC_READ_INPUT_REGISTER:
+                    case MB_FUNC_WRITE_SINGLE_COIL:
+                    case MB_FUNC_WRITE_REGISTER:
+                    case MB_FUNC_WRITE_MULTIPLE_COILS:
+                    case MB_FUNC_WRITE_MULTIPLE_REGISTERS: {
+                        uint16_t addr = ((uint16_t)mbs_obj->frame[MB_PDU_DATA_OFF] << 8)
+                                        | mbs_obj->frame[MB_PDU_DATA_OFF + 1];
+                        addr += bank_shift;
+                        mbs_obj->frame[MB_PDU_DATA_OFF] = (uint8_t)(addr >> 8);
+                        mbs_obj->frame[MB_PDU_DATA_OFF + 1] = (uint8_t)(addr & 0xFF);
+                        break;
+                    }
+                    case MB_FUNC_READWRITE_MULTIPLE_REGISTERS: {
+                        /* Two address fields: read start, then write start 4 bytes later. */
+                        uint16_t addr = ((uint16_t)mbs_obj->frame[MB_PDU_DATA_OFF] << 8)
+                                        | mbs_obj->frame[MB_PDU_DATA_OFF + 1];
+                        addr += bank_shift;
+                        mbs_obj->frame[MB_PDU_DATA_OFF] = (uint8_t)(addr >> 8);
+                        mbs_obj->frame[MB_PDU_DATA_OFF + 1] = (uint8_t)(addr & 0xFF);
+                        addr = ((uint16_t)mbs_obj->frame[MB_PDU_DATA_OFF + 4] << 8)
+                               | mbs_obj->frame[MB_PDU_DATA_OFF + 5];
+                        addr += bank_shift;
+                        mbs_obj->frame[MB_PDU_DATA_OFF + 4] = (uint8_t)(addr >> 8);
+                        mbs_obj->frame[MB_PDU_DATA_OFF + 5] = (uint8_t)(addr & 0xFF);
+                        break;
+                    }
+                    default:
+                        break;
+                }
+            }
             exception = mbs_check_invoke_handler(inst, mbs_obj->func_code, mbs_obj->frame, &mbs_obj->length);
+            /* Un-bank the echoed register address in write-class
+             * responses (FC 05/06/15/16 echo the request address; read
+             * and FC23 responses carry no address, exception frames are
+             * rebuilt below without one). Without this the client sees
+             * the internal banked address and rejects the reply. */
+            if (bank_shift && (exception == MB_EX_NONE)) {
+                switch (mbs_obj->func_code) {
+                    case MB_FUNC_WRITE_SINGLE_COIL:
+                    case MB_FUNC_WRITE_REGISTER:
+                    case MB_FUNC_WRITE_MULTIPLE_COILS:
+                    case MB_FUNC_WRITE_MULTIPLE_REGISTERS: {
+                        uint16_t addr = ((uint16_t)mbs_obj->frame[MB_PDU_DATA_OFF] << 8)
+                                        | mbs_obj->frame[MB_PDU_DATA_OFF + 1];
+                        addr -= bank_shift;
+                        mbs_obj->frame[MB_PDU_DATA_OFF] = (uint8_t)(addr >> 8);
+                        mbs_obj->frame[MB_PDU_DATA_OFF + 1] = (uint8_t)(addr & 0xFF);
+                        break;
+                    }
+                    default:
+                        break;
+                }
+            }
             // If the request was not sent to the broadcast address, return a reply.
             if ((mbs_obj->rcv_addr != MB_ADDRESS_BROADCAST) || (mbs_obj->cur_mode == MB_TCP)) {
                 if (exception != MB_EX_NONE) {

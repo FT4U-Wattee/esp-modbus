@@ -218,6 +218,21 @@ esp_err_t mbc_slave_set_descriptor(void *ctx, mb_register_area_descriptor_t desc
  */
 esp_err_t mbc_set_slave_id(void *ctx, uint8_t uid, bool is_running, uint8_t const *data_ptr, uint8_t data_len);
 
+/*! \brief Set the number of consecutive UIDs this slave accepts (multi-UID banking).
+ *
+ * With span N, UIDs uid..uid+N-1 are accepted; a request to UID uid+k has its
+ * register address shifted by k * MB_UID_BANK_REGS before area lookup, so each
+ * UID exposes an identical register map backed by its own descriptor bank.
+ * UID 0 (broadcast) and 255 (TCP pseudo-address) map to bank 0.
+ * Call between create and start. Default span is 1 (stock behavior).
+ * Valid range is 1 .. (65535 / MB_UID_BANK_REGS) so the highest bank's shifted
+ * address stays within uint16 register space; larger spans are rejected.
+ *
+ * \param ctx - context pointer of the initialized modbus interface
+ * \param span - number of consecutive accepted UIDs (>= 1)
+ */
+esp_err_t mbc_slave_set_uid_span(void *ctx, uint8_t span);
+
 /*! \brief Get slave identificator from the modbus object.
  *
  * This function is used to get the Slave ID array for modbus object.

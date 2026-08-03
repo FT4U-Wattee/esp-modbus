@@ -124,6 +124,12 @@ uint8_t mb_util_get_bits(uint8_t *byte_buf, uint16_t bit_offset, uint8_t but_num
  */
 mb_err_enum_t mbs_set_slave_id(mb_base_t *inst, uint8_t sl_id, bool is_running, uint8_t const *data_ptr, uint16_t len);
 
+
+/*! \brief Set the number of consecutive UIDs the slave accepts (multi-UID banking).
+ *         UID (base + k) maps requests to register bank k (offset k * MB_UID_BANK_REGS).
+ */
+mb_err_enum_t mbs_set_uid_span(mb_base_t *inst, uint8_t span);
+
 /*! \brief Standard function to get slave ID from the modbus object.
  *
  * This function is used to get the Slave ID array for modbus object.

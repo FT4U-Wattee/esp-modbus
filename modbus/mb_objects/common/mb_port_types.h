@@ -73,6 +73,11 @@ struct port_common_opts_s {
     uint64_t test_tout_us;          /*!< Modbus test timeout (reserved) */
 } __attribute__((__packed__));
 
+/* Register-bank stride per accepted UID for the multi-UID TCP slave
+ * (see mbc_slave_set_uid_span()). Public so consumers can compute
+ * bank offsets: bank k = registers [k * MB_UID_BANK_REGS ...]. */
+#define MB_UID_BANK_REGS (1000)
+
 struct port_tcp_opts_s {
     mb_mode_type_t mode;            /*!< Modbus communication mode */
     struct {

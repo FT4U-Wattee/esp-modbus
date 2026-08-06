@@ -647,6 +647,12 @@ void mb_drv_tcp_task(void *ctx)
                         int fd = mb_drv_open(drv_obj, node_info, 0);
                         if (fd < 0) {
                             ESP_LOGE(TAG, "%p, unable to open node: %s", drv_obj, node_info.ip_addr_str);
+                            /* The accepted socket was not registered anywhere:
+                             * release it here, or it stays in CLOSE_WAIT forever
+                             * and the client sees a connection that never
+                             * answers. */
+                            mb_set_linger(sock_id, 0);
+                            close(sock_id);
                         } else {
                             DRIVER_SEND_EVENT(ctx, MB_EVENT_CONNECT, fd);
                         }

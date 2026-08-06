@@ -36,6 +36,17 @@ static const char *TAG = "mbc_tcp.master";
 
 #define MB_TCP_CONNECTION_TOUT  pdMS_TO_TICKS(CONFIG_FMB_TCP_CONNECTION_TOUT_SEC * 1000)
 
+/* Controller-task shutdown bit, private to this file (BIT9 is unused by the
+ * public mb_event_group_t). The delete path requests a cooperative shutdown
+ * instead of vTaskDelete()ing the task from outside: the task may be inside
+ * poll() holding the shared event loop's internal mutex, and killing it there
+ * wedges event delivery for every other master/slave instance. On the request
+ * the task parks itself in vTaskSuspend(NULL) -- a suspended task provably
+ * holds no locks and sits at a known point, so the deleter can vTaskDelete()
+ * it safely once it observes the eSuspended state. */
+#define MB_EVENT_TASK_SHUTDOWN_REQ  (BIT9)
+#define MB_TASK_EXIT_TOUT_MS        (2000)
+
 // Modbus event processing task
 static void modbus_tcp_master_task(void *param)
 {
@@ -44,12 +55,19 @@ static void modbus_tcp_master_task(void *param)
 
     // Main Modbus stack processing cycle
     for (;;) {
-        // Wait for poll events
+        // Wait for poll events or a shutdown request from the delete path
         BaseType_t status = xEventGroupWaitBits(mbm_opts->event_group_handle,
-                                                (BaseType_t)(MB_EVENT_STACK_STARTED),
+                                                (BaseType_t)(MB_EVENT_STACK_STARTED | MB_EVENT_TASK_SHUTDOWN_REQ),
                                                 pdFALSE,
                                                 pdFALSE,
                                                 portMAX_DELAY);
+        if (status & MB_EVENT_TASK_SHUTDOWN_REQ) {
+            /* Park here holding nothing; the delete path observes eSuspended
+             * and performs the vTaskDelete(). Nothing (event group, options,
+             * iface) may be touched after this point -- the deleter frees it
+             * all as soon as the suspension is observed. */
+            vTaskSuspend(NULL);
+        }
         // Check if stack started then poll for data
         if (status & MB_EVENT_STACK_STARTED) {
             (void)mbm_iface->mb_base->poll(mbm_iface->mb_base);
@@ -556,6 +574,7 @@ static esp_err_t mbc_tcp_master_delete(void *ctx)
     mbm_controller_iface_t *mbm_iface = MB_MASTER_GET_IFACE(ctx);
     mb_master_options_t *mbm_opts = MB_MASTER_GET_OPTS(ctx);
     mb_err_enum_t mb_error = MB_ENOERR;
+    esp_err_t first_err = ESP_OK;
 
     // Check the stack started bit
     BaseType_t status = xEventGroupWaitBits(mbm_opts->event_group_handle,
@@ -565,12 +584,36 @@ static esp_err_t mbc_tcp_master_delete(void *ctx)
                                             pdMS_TO_TICKS(mbm_opts->comm_opts.tcp_opts.response_tout_ms));
     if (mbm_iface->is_active || (status & MB_EVENT_STACK_STARTED)) {
         ESP_LOGD(TAG, "mb stack is active, try to disable.");
-        MB_RETURN_ON_FALSE((mbc_tcp_master_stop(ctx) == ESP_OK),
-                           ESP_ERR_INVALID_STATE, TAG, "mb stack stop failure.");
+        /* A failed stop must not abort the teardown: returning early leaves a
+         * fully-alive instance (running task, registered event handlers) that
+         * the caller believes is gone. Record the error, keep tearing down. */
+        esp_err_t err = mbc_tcp_master_stop(ctx);
+        if (err != ESP_OK) {
+            first_err = err;
+            ESP_LOGE(TAG, "mb stack stop failed (0x%x), continue teardown.", (unsigned)err);
+        }
     }
     mbm_iface->is_active = false;
-    vTaskDelete(mbm_opts->task_handle);
-    mbm_opts->task_handle = NULL;
+    /* Cooperative task shutdown -- see the MB_EVENT_TASK_* comment above
+     * modbus_tcp_master_task() for why the task must exit at its own safe
+     * point rather than be deleted from outside. */
+    if (mbm_opts->task_handle) {
+        xEventGroupSetBits(mbm_opts->event_group_handle, (EventBits_t)MB_EVENT_TASK_SHUTDOWN_REQ);
+        /* Wait for the task to park itself in vTaskSuspend(NULL); only then is
+         * vTaskDelete() safe (never mid-poll, never holding the shared event
+         * loop mutex). */
+        TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(MB_TASK_EXIT_TOUT_MS);
+        while ((eTaskGetState(mbm_opts->task_handle) != eSuspended)
+               && ((int32_t)(deadline - xTaskGetTickCount()) > 0)) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+        if (eTaskGetState(mbm_opts->task_handle) != eSuspended) {
+            ESP_LOGE(TAG, "controller task did not park in %u ms, forcing delete.",
+                     (unsigned)MB_TASK_EXIT_TOUT_MS);
+        }
+        vTaskDelete(mbm_opts->task_handle);
+        mbm_opts->task_handle = NULL;
+    }
     vEventGroupDelete(mbm_opts->event_group_handle);
     mbm_opts->event_group_handle = NULL;
     if (xSemaphoreTake(mbm_opts->mbm_sema, pdMS_TO_TICKS(MB_MIN_RESP_DELAY_MS)) == pdTRUE) {
@@ -579,11 +622,16 @@ static esp_err_t mbc_tcp_master_delete(void *ctx)
     vSemaphoreDelete(mbm_opts->mbm_sema);
     mbm_opts->mbm_sema = NULL;
     mb_error = mbm_iface->mb_base->delete (mbm_iface->mb_base);
-    MB_RETURN_ON_FALSE((mb_error == MB_ENOERR), ESP_ERR_INVALID_STATE, TAG,
-                       "mb stack delete failure, returned (0x%x).", (unsigned)mb_error);
+    if (mb_error != MB_ENOERR) {
+        /* The stack object could not be destroyed and may still reference this
+         * iface (descr.parent): deliberately leak the iface rather than free
+         * memory a possibly-live object can still reach. */
+        ESP_LOGE(TAG, "mb stack delete failure, returned (0x%x), iface leaked.", (unsigned)mb_error);
+        return (first_err == ESP_OK) ? ESP_ERR_INVALID_STATE : first_err;
+    }
     free(mbm_iface); // free the memory allocated
     ctx = NULL;
-    return ESP_OK;
+    return first_err;
 }
 
 // Initialization of resources for Modbus TCP master controller

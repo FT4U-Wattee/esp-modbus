@@ -92,6 +92,19 @@ int32_t write_event(void *ctx, mb_event_info_t *event)
                                       sizeof(mb_event_info_t), MB_EVENT_TOUT);
     if ((err != ESP_OK)) {
         ESP_LOGE(TAG, "%p, event loop send fail, err = %d.", ctx, (int)err);
+        /* Poke the eventfd anyway, then report the failure.
+         *
+         * esp_event_loop_run() -- the only thing that drains this queue -- is
+         * called from the driver task exclusively when its own eventfd fires
+         * (see the select loop in mb_drv_task()). Returning here without the
+         * write leaves select() asleep, so a queue that fills once can never be
+         * drained: every subsequent post blocks for MB_EVENT_TOUT, fails, and
+         * skips the write again. The stall is permanent and self-sustaining.
+         *
+         * Waking the task costs one spurious loop_run and converts that into a
+         * recoverable backlog. The eventfd is a counter and read_event() drains
+         * it wholesale, so the extra write cannot accumulate. */
+        (void)write(drv_obj->event_fd, (char *)&event->val, sizeof(mb_event_info_t));
         return -1;
     }
     // send eventfd to just trigger select

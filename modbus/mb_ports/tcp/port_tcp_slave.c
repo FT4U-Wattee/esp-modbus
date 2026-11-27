@@ -34,6 +34,7 @@ typedef struct {
 static const char *TAG = "mb_port.tcp.slave";
 
 static uint64_t mbs_port_tcp_sync_event(void *inst, mb_sync_event_t sync_event);
+static void mbs_retrigger_pending_transactions(void *ctx, mbs_tcp_port_t *port_obj);
 
 static esp_err_t mbs_port_tcp_register_handlers(void *ctx)
 {
@@ -246,6 +247,7 @@ bool mbs_port_tcp_send_data(mb_port_base_t *inst, uint8_t *frame, uint16_t lengt
 
     MB_RETURN_ON_FALSE((frame && (length > 0)), false, TAG, "incorrect arguments.");
     bool frame_sent = false;
+    bool retrigger_pending = false;
 
     uint16_t tid = MB_TCP_MBAP_GET_FIELD(frame, MB_TCP_TID);
     port_driver_t *drv_obj = port_obj->drv_obj;
@@ -261,7 +263,7 @@ bool mbs_port_tcp_send_data(mb_port_base_t *inst, uint8_t *frame, uint16_t lengt
         pnode = mb_drv_get_node(drv_obj, node_id);
         if (pnode && buf && (tid == msg_id)) {
             int write_length = mb_drv_write(drv_obj, node_id, frame, length);
-            if (pnode && write_length) {
+            if (write_length > 0) {
                 frame_sent = true;
                 ESP_LOGD(TAG, "%p, node: #%d, socket(#%d)[%s], send packet TID: 0x%04" PRIx16 ":0x%04" PRIx16 ", %p, len: %d, ",
                          drv_obj, pnode->index, pnode->sock_id,
@@ -271,24 +273,44 @@ bool mbs_port_tcp_send_data(mb_port_base_t *inst, uint8_t *frame, uint16_t lengt
                          drv_obj, pnode->index, pnode->sock_id,
                          pnode->addr_info.node_name_str, (unsigned)tid, (unsigned)msg_id, frame, length);
             }
-            if (ESP_OK != transaction_item_set_state(item, REPLIED)) {
-                ESP_LOGE(TAG, "transaction queue set reply state fail.");
+            if (frame_sent) {
+                if (ESP_OK != transaction_item_set_state(item, REPLIED)) {
+                    ESP_LOGE(TAG, "transaction queue set reply state fail.");
+                }
+            } else {
+                /* The reply was not queued for sending (tx queue full or write error): end the
+                 * transaction now instead of leaving a replied head until its node closes or it expires. */
+                if (transaction_delete_item(port_obj->transaction, item) != ESP_OK) {
+                    ESP_LOGE(TAG, "Failed to remove queued TID:0x%04" PRIx16, tid);
+                }
+                (void)mb_drv_set_status_flag(drv_obj, MB_FLAG_TRANSACTION_READY);
+                retrigger_pending = true;
             }
         } else {
-            ESP_LOGE(TAG, "%p, node: #%d, socket(#%d)[%s], could not write transaction, TID: 0x%04" PRIx16 ":0x%04" PRIx16 ", %p, len: %d, ",
-                     drv_obj, pnode->index, pnode->sock_id, pnode->addr_info.node_name_str,
-                     (unsigned)tid, (unsigned)msg_id, frame, length);
+            if (pnode) {
+                ESP_LOGE(TAG, "%p, node: #%d, socket(#%d)[%s], could not write transaction, TID: 0x%04" PRIx16 ":0x%04" PRIx16 ", %p, len: %d, ",
+                         drv_obj, pnode->index, pnode->sock_id, pnode->addr_info.node_name_str,
+                         (unsigned)tid, (unsigned)msg_id, frame, length);
+            } else {
+                ESP_LOGE(TAG, "%p, node #%d is closed, drop transaction TID: 0x%04" PRIx16 ":0x%04" PRIx16 ", len: %d",
+                         drv_obj, node_id, (unsigned)tid, (unsigned)msg_id, length);
+            }
             if (item && transaction_delete_item(port_obj->transaction, item) != ESP_OK) {
                 ESP_LOGE(TAG, "Failed to remove queued TID:0x%04" PRIx16, tid);
             } else {
                 ESP_LOGD(TAG, "Remove the message TID:0x%04" PRIx16, tid);
             }
             (void)mb_drv_set_status_flag(drv_obj, MB_FLAG_TRANSACTION_READY);
+            retrigger_pending = true;
         }
     } else {
         ESP_LOGE(TAG, "can not find the confirmed transaction TID: 0x%04" PRIx16 ", drop the frame", tid);
+        retrigger_pending = true;
     }
     mb_drv_unlock(drv_obj);
+    if (retrigger_pending) {
+        mbs_retrigger_pending_transactions(drv_obj, port_obj);
+    }
 
     return frame_sent;
 }
@@ -529,6 +551,10 @@ MB_EVENT_HANDLER(mbs_on_send_data)
                     }
                     (void)mb_drv_set_status_flag(drv_obj, MB_FLAG_TRANSACTION_READY);
                     mb_drv_unlock(drv_obj);
+                    if (ret >= 0) {
+                        // Start the next queued request now instead of waiting for the next arrival.
+                        mbs_retrigger_pending_transactions(ctx, port_obj);
+                    }
                 } else {
                     // Warn user if master sent a new request before this response was dispatched.
                     // The response is still sent normally — this only indicates that the master's
@@ -565,6 +591,10 @@ MB_EVENT_HANDLER(mbs_on_send_data)
                     }
                     (void)mb_drv_set_status_flag(drv_obj, MB_FLAG_TRANSACTION_READY);
                     mb_drv_unlock(drv_obj);
+                    if (ret >= 0) {
+                        // Start the next queued request now instead of waiting for the next arrival.
+                        mbs_retrigger_pending_transactions(ctx, port_obj);
+                    }
                 }
             } else {
                 // It looks like no current registered transaction. It might be happen if the transaction has deleted as expired.

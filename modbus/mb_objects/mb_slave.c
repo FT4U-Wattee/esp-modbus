@@ -499,6 +499,28 @@ mb_err_enum_t mbs_poll(mb_base_t *inst)
                     (void)mb_port_event_post(MB_OBJ(inst->port_obj), EVENT(EV_EXECUTE | EV_TRANS_START));
                     MB_PRT_BUF(inst->descr.parent_name, ":MB_RECV",
                                &mbs_obj->frame[MB_PDU_FUNC_OFF], mbs_obj->length, ESP_LOG_DEBUG);
+                } else if (mbs_obj->cur_mode == MB_TCP) {
+                    /* A TCP request for a unit this slave does not serve is answered with a
+                     * gateway exception. Ignoring it silently leaves the resource lock
+                     * taken for good (only the port transaction expires), so the slave stops
+                     * answering every master until a restart. The reply path ends the
+                     * transaction and releases the lock. Serial modes stay silent: the bus
+                     * is shared. */
+                    uint8_t func = mbs_obj->frame[MB_PDU_FUNC_OFF];
+                    mbs_obj->curr_trans_id = event.get_ts;
+                    ESP_LOGD(TAG, MB_OBJ_FMT":request for unserved UID %u, exception 0x%02x",
+                             MB_OBJ_PARENT(inst), (unsigned)mbs_obj->rcv_addr, (unsigned)MB_EX_GATEWAY_TGT_FAILED);
+                    mbs_obj->length = 0;
+                    mbs_obj->frame[mbs_obj->length++] = (uint8_t)(func | MB_FUNC_ERROR);
+                    mbs_obj->frame[mbs_obj->length++] = (uint8_t)MB_EX_GATEWAY_TGT_FAILED;
+                    status = MB_OBJ(inst->transp_obj)->frm_send(inst->transp_obj, mbs_obj->rcv_addr, mbs_obj->frame, mbs_obj->length);
+                    if (status != MB_ENOERR) {
+                        ESP_LOGE(TAG, MB_OBJ_FMT": frame send error: %d.", MB_OBJ_PARENT(inst), (int)status);
+                        mb_port_event_set_err_type(MB_OBJ(inst->port_obj), EV_ERROR_RESPOND_TIMEOUT);
+                        (void)mb_port_event_post(MB_OBJ(inst->port_obj), EVENT(EV_ERROR_PROCESS));
+                    } else {
+                        (void)mb_port_event_post(MB_OBJ(inst->port_obj), EVENT(EV_FRAME_SENT));
+                    }
                 }
             } else {
                 ESP_LOGE(TAG, MB_OBJ_FMT":frame receive error. %d", MB_OBJ_PARENT(inst), (int)status);
